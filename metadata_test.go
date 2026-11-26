@@ -110,6 +110,28 @@ func TestUpdateMetadata(t *testing.T) {
 		mockDS.AssertExpectations(t)
 	})
 
+	t.Run("Update Transaction Metadata leaves execution flags", func(t *testing.T) {
+		mockDS := new(mocks.MockDataSource)
+		blnk := &Blnk{datasource: mockDS}
+
+		mockDS.On("TransactionExistsByIDOrParentID", ctx, "txn_123").Return(true, nil)
+
+		newMetadata := map[string]interface{}{
+			"invoice":         "INV-1",
+			"allow_overdraft": true,
+			"inflight":        false,
+			"atomic":          true,
+		}
+		mockDS.On("UpdateTransactionMetadata", ctx, "txn_123", map[string]interface{}{"invoice": "INV-1"}).Return(nil)
+
+		result, err := blnk.UpdateMetadata(ctx, "txn_123", newMetadata)
+
+		assert.NoError(t, err)
+		assert.Equal(t, map[string]interface{}{"invoice": "INV-1"}, result)
+		assert.Equal(t, true, newMetadata["allow_overdraft"], "the caller's map is left as they sent it")
+		mockDS.AssertExpectations(t)
+	})
+
 	t.Run("Update Balance Metadata", func(t *testing.T) {
 		mockDS := new(mocks.MockDataSource)
 		blnk := &Blnk{datasource: mockDS}
@@ -602,6 +624,26 @@ func TestUpdateMetadata_TransactionPatchPayloadWithoutRefetch(t *testing.T) {
 	meta, ok := data["meta_data_patch"].(map[string]interface{})
 	require.True(t, ok)
 	assert.Equal(t, "bulk", meta["tag"])
+	mockDS.AssertExpectations(t)
+}
+
+// TestUpdateMetadata_TransactionIgnoresOverdraftLimit checks that a metadata
+// update cannot change the overdraft limit queue recovery reads back for a
+// queued transaction.
+func TestUpdateMetadata_TransactionIgnoresOverdraftLimit(t *testing.T) {
+	mockDS := new(mocks.MockDataSource)
+	newMetadata := map[string]interface{}{"tag": "vip", "overdraft_limit": 1000.0}
+	mockDS.On("TransactionExistsByIDOrParentID", mock.Anything, "txn_od_1").Return(true, nil).Once()
+	mockDS.On("UpdateTransactionMetadata", mock.Anything, "txn_od_1", map[string]interface{}{"tag": "vip"}).Return(nil).Once()
+	mockDS.On("ListTransactionsByMetadataScope", mock.Anything, "txn_od_1", mock.Anything, mock.Anything).
+		Return([]*model.Transaction{}, nil).Maybe()
+
+	b, _ := setupMetadataWebhookBlnk(t, mockDS, "http://localhost:1/webhooks")
+	got, err := b.UpdateMetadata(context.Background(), "txn_od_1", newMetadata)
+	require.NoError(t, err)
+
+	assert.NotContains(t, got, "overdraft_limit")
+	assert.Equal(t, 1000.0, newMetadata["overdraft_limit"], "caller's map must not be modified")
 	mockDS.AssertExpectations(t)
 }
 
